@@ -118,10 +118,21 @@ struct clipassApp: App {
         ProcessInfo.processInfo.disableSuddenTermination()
     }
 
+    private static let menuBarIcon: NSImage = {
+        guard let icon = Bundle.module.image(forResource: "MenuBarIcon") else {
+            preconditionFailure("MenuBarIcon.pdf is missing from the clipass resource bundle.")
+        }
+        icon.isTemplate = true
+        return icon
+    }()
+
     var body: some Scene {
-        MenuBarExtra("clipass", systemImage: "doc.on.clipboard") {
+        MenuBarExtra {
             ClipboardPopup(monitor: services.clipboardMonitor)
                 .modelContext(services.modelContainer.mainContext)
+        } label: {
+            Image(nsImage: Self.menuBarIcon)
+                .accessibilityLabel("clipass")
         }
         .menuBarExtraStyle(.window)
 

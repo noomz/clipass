@@ -21,6 +21,7 @@ let package = Package(
             ],
             path: "clipass",
             exclude: ["Info.plist", "AppIcon.icns", "AppIcon.iconset"],
+            resources: [.copy("Resources/MenuBarIcon.pdf")],
             // Sparkle.framework ships in clipass.app/Contents/Frameworks.
             linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]
         ),
