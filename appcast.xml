@@ -6,6 +6,14 @@
         <description>clipass update feed</description>
         <language>en</language>
         <item>
+            <title>Version 1.8.1</title>
+            <pubDate>Wed, 02 Dec 2026 12:10:21 GMT</pubDate>
+            <sparkle:version>21</sparkle:version>
+            <sparkle:shortVersionString>1.8.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/noomz/clipass/releases/download/v1.8.1/clipass-v1.8.1-macos-arm64.dmg" sparkle:edSignature="4ppNGh/YRgo83dIopJ3lH1QSyh3wFeLkU8b+tAbdMHN1iiikEvusvve7uSPRHmdKFyyNWEdlb/VM9GV12KkaDQ==" length="3531096" type="application/octet-stream" />
+        </item>
+        <item>
             <title>Version 1.8.0</title>
             <pubDate>Sat, 21 Nov 2026 07:48:48 GMT</pubDate>
             <sparkle:version>20</sparkle:version>
