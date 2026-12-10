@@ -28,6 +28,11 @@ class ClipboardMonitor {
     // crashes (matched from exmen's double-resume prevention pattern).
     private var isSuspended = false
     private let suspendLock = NSLock()
+    private var acceptInFlight = false
+    private var retryNotBefore = Date.distantPast
+    private var reopenNotBefore = Date.distantPast
+    private var readThrough = 0
+    private var inbox: [PendingCapture] = []
 
     var maxItems: Int {
         let stored = UserDefaults.standard.integer(forKey: "maxHistoryItems")
@@ -46,6 +51,7 @@ class ClipboardMonitor {
     init(pasteboard: NSPasteboard = .general) {
         self.pasteboard = pasteboard
         lastChangeCount = pasteboard.changeCount
+        readThrough = pasteboard.changeCount
         observeSleepWake()
     }
 
@@ -88,6 +94,22 @@ class ClipboardMonitor {
         self.hookEngine = engine
     }
 
+    /// Called on the main queue when a fetch or save can no longer use the current store.
+    /// Returns a context from a newly opened store, or nil to keep retrying on the old one.
+    var replaceStore: (() -> ModelContext?)?
+
+    /// Test hook. Production leaves this nil. Throw to fail the history save before it commits.
+    var beforeSave: (() throws -> Void)?
+
+    /// How long to wait before opening another store connection after a failed reopen.
+    var reopenDelay: TimeInterval = 5
+
+    /// Read on the poll queue in the same turn as the pasteboard. A retry keeps that value.
+    var frontmostBundleID: () -> String? = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }
+
+    /// Test hook. Runs on the poll queue after a copy has been stored for saving.
+    var afterPollSample: (() -> Void)?
+
     // MARK: - Sleep / Wake handling
 
     /// Subscribe to system sleep/wake notifications to safely pause and
@@ -124,7 +146,9 @@ class ClipboardMonitor {
         // Refresh the change count so the first poll after wake doesn't
         // see a stale value and misfire.
         changeCountLock.lock()
-        lastChangeCount = pasteboard.changeCount
+        let count = pasteboard.changeCount
+        lastChangeCount = count
+        readThrough = count
         changeCountLock.unlock()
 
         suspendLock.lock()
@@ -165,144 +189,263 @@ class ClipboardMonitor {
         timer = nil
     }
 
-    private func poll() {
-        changeCountLock.lock()
-        let currentChangeCount = lastChangeCount
-        changeCountLock.unlock()
+    private enum RecordOutcome {
+        case commit(Int)
+        case retry(TimeInterval)
+    }
 
+    private struct PendingCapture {
+        let changeCount: Int
+        let payload: CapturedPayload
+        let sourceApp: String?
+    }
+
+    private struct CaptureUndo {
+        var inserted: ClipboardItem?
+        var updated: ClipboardItem?
+        var timestamp: Date?
+        var sourceApp: String?
+    }
+
+    func poll() {
         let pasteboardCount = pasteboard.changeCount
-        guard pasteboardCount != currentChangeCount else { return }
-
         changeCountLock.lock()
-        lastChangeCount = pasteboardCount
+        let through = readThrough
+        let busy = acceptInFlight
+        let wait = retryNotBefore
         changeCountLock.unlock()
 
-        // Check for ignored types (password managers, etc.)
-        if let types = pasteboard.types {
-            for type in types {
-                if ignoredTypes.contains(type.rawValue) {
-                    return // Skip secure content
-                }
+        if pasteboardCount != through {
+            captureChange(pasteboardCount)
+        }
+        guard !busy, Date() >= wait else { return }
+        beginNextSave()
+    }
+
+    /// Sampling stays ahead of saving. A copy observed while a save is in flight remains queued after a newer copy replaces it.
+    private func captureChange(_ pasteboardCount: Int) {
+        let skipped = pasteboard.types?.contains { ignoredTypes.contains($0.rawValue) } ?? false
+        let read = skipped ? nil : ClipboardCapture.read(from: pasteboard)
+        let sourceApp = read == nil ? nil : frontmostBundleID()
+        var sampled = false
+        changeCountLock.lock()
+        if pasteboardCount != readThrough {
+            readThrough = pasteboardCount
+            if let read, !inbox.contains(where: { $0.changeCount == pasteboardCount }) {
+                inbox.append(PendingCapture(changeCount: pasteboardCount, payload: read, sourceApp: sourceApp))
+                sampled = true
             }
         }
+        changeCountLock.unlock()
+        if sampled { afterPollSample?() }
+    }
 
-        // Image encoding happens here, on the timer queue, not on main.
-        guard let captured = ClipboardCapture.read(from: pasteboard) else { return }
-
-        let sourceApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+    private func beginNextSave() {
+        changeCountLock.lock()
+        guard !acceptInFlight, Date() >= retryNotBefore, let next = inbox.first else {
+            changeCountLock.unlock()
+            return
+        }
+        acceptInFlight = true
+        changeCountLock.unlock()
 
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, let context = self.modelContext else { return }
-            switch captured {
-            case .text(let content): self.recordText(content, sourceApp: sourceApp, context: context)
-            case .image(let image): self.recordImage(image, sourceApp: sourceApp, context: context)
+            guard let self else { return }
+            let outcome: RecordOutcome
+            switch next.payload {
+            case .text(let content):
+                outcome = self.recordText(content, sourceApp: next.sourceApp, observedCount: next.changeCount)
+            case .image(let image):
+                outcome = self.recordImage(image, sourceApp: next.sourceApp, observedCount: next.changeCount)
             }
+            self.apply(outcome, capture: next)
         }
     }
 
-    private func recordText(_ content: String, sourceApp: String?, context: ModelContext) {
-        // Apply transforms if engine is available
-        var transformedContent = content
-        if let engine = transformEngine {
-            transformedContent = engine.transform(content, sourceApp: sourceApp)
-        }
-
-        // Update clipboard if content was transformed
-        if transformedContent != content {
-            pasteboard.clearContents()
-            pasteboard.setString(transformedContent, forType: .string)
-            // Update lastChangeCount to avoid re-polling our own change
-            changeCountLock.lock()
-            lastChangeCount = pasteboard.changeCount
-            changeCountLock.unlock()
-        }
-
-        if isIgnored(sourceApp, context: context) { return }
-
-        // Check ignored patterns
-        let patternDescriptor = FetchDescriptor<IgnoredPattern>()
-        if let ignoredPatterns = try? context.fetch(patternDescriptor) {
-            for ignoredPattern in ignoredPatterns where ignoredPattern.isEnabled {
-                if let regex = getRegex(for: ignoredPattern),
-                   transformedContent.contains(regex) {
-                    return // Skip content matching ignore pattern
-                }
+    private func apply(_ outcome: RecordOutcome, capture: PendingCapture) {
+        changeCountLock.lock()
+        var saved = false
+        switch outcome {
+        case .commit(let count):
+            if inbox.first?.changeCount == capture.changeCount {
+                inbox.removeFirst()
             }
+            lastChangeCount = count
+            if count > readThrough { readThrough = count }
+            retryNotBefore = .distantPast
+            saved = true
+        case .retry(let delay) where delay > 0:
+            retryNotBefore = Date().addingTimeInterval(delay)
+        case .retry:
+            break
+        }
+        acceptInFlight = false
+        changeCountLock.unlock()
+        if saved { beginNextSave() }
+    }
+
+    private func recordText(_ content: String, sourceApp: String?, observedCount: Int) -> RecordOutcome {
+        guard let context = modelContext else { return .retry(0) }
+        let transformedContent = transformEngine?.transform(content, sourceApp: sourceApp) ?? content
+        do {
+            if try isIgnored(sourceApp, context: context) || (try matchesIgnoredPattern(transformedContent, context: context)) {
+                reopenNotBefore = .distantPast
+                return .commit(publishTransform(transformedContent, original: content, observedCount: observedCount))
+            }
+        } catch {
+            return fail(error)
         }
 
-        // Deduplicate: if this content already exists in history,
-        // move it to the top by updating its timestamp instead of
-        // inserting a new row. Image labels never match text.
-        let searchContent = transformedContent
-        var existingDescriptor = FetchDescriptor<ClipboardItem>(
-            predicate: #Predicate { $0.content == searchContent && $0.imageHash == nil }
-        )
-        existingDescriptor.fetchLimit = 1
-        if let existing = try? context.fetch(existingDescriptor).first {
-            existing.timestamp = Date()
-            existing.sourceApp = sourceApp
-        } else {
-            let item = ClipboardItem(
-                content: transformedContent,
-                sourceApp: sourceApp,
-                timestamp: Date()
+        var undo = CaptureUndo()
+        do {
+            // Deduplicate: if this content already exists in history,
+            // move it to the top by updating its timestamp instead of
+            // inserting a new row. Image labels never match text.
+            let searchContent = transformedContent
+            var existingDescriptor = FetchDescriptor<ClipboardItem>(
+                predicate: #Predicate { $0.content == searchContent && $0.imageHash == nil }
             )
-            context.insert(item)
+            existingDescriptor.fetchLimit = 1
+            if let existing = try context.fetch(existingDescriptor).first {
+                undo.updated = existing
+                undo.timestamp = existing.timestamp
+                undo.sourceApp = existing.sourceApp
+                existing.timestamp = Date()
+                existing.sourceApp = sourceApp
+            } else {
+                let item = ClipboardItem(content: transformedContent, sourceApp: sourceApp, timestamp: Date())
+                context.insert(item)
+                undo.inserted = item
+            }
+
+            try beforeSave?()
+            try context.save()
+        } catch {
+            undoCapture(undo, in: context)
+            return fail(error)
         }
+
+        // The history row is durable. A prune failure must not roll it back or drop other unsaved edits.
+        do {
+            try pruneOldItems(context: context)
+            if context.hasChanges { try context.save() }
+        } catch {
+            print("[ClipboardMonitor] prune failed (\(error)).")
+        }
+
         lastSavedContent = transformedContent
-
-        // Prune old items if exceeding maxItems
-        pruneOldItems(context: context)
-
-        if (try? context.save()) != nil {
-            captureSubject.send()
-        }
-
-        // Execute hooks after save
+        reopenNotBefore = .distantPast
+        captureSubject.send()
         hookEngine?.executeHooks(content: transformedContent, sourceApp: sourceApp)
+        return .commit(publishTransform(transformedContent, original: content, observedCount: observedCount))
     }
 
     // Transforms would rewrite the pasteboard as text, and patterns and hooks expect text, so images skip all three.
-    private func recordImage(_ image: CapturedImage, sourceApp: String?, context: ModelContext) {
-        if isIgnored(sourceApp, context: context) { return }
-
-        let hash: String? = image.hash
-        var existingDescriptor = FetchDescriptor<ClipboardItem>(predicate: #Predicate { $0.imageHash == hash })
-        existingDescriptor.fetchLimit = 1
-        if let existing = try? context.fetch(existingDescriptor).first {
-            existing.timestamp = Date()
-            existing.sourceApp = sourceApp
-        } else {
-            context.insert(ClipboardItem(content: image.label, sourceApp: sourceApp, timestamp: Date(),
-                                         imageData: image.png, thumbnailData: image.thumbnail, imageHash: image.hash))
+    private func recordImage(_ image: CapturedImage, sourceApp: String?, observedCount: Int) -> RecordOutcome {
+        guard let context = modelContext else { return .retry(0) }
+        do {
+            if try isIgnored(sourceApp, context: context) {
+                reopenNotBefore = .distantPast
+                return .commit(observedCount)
+            }
+        } catch {
+            return fail(error)
         }
 
-        pruneOldItems(context: context)
+        var undo = CaptureUndo()
+        do {
+            let hash: String? = image.hash
+            var existingDescriptor = FetchDescriptor<ClipboardItem>(predicate: #Predicate { $0.imageHash == hash })
+            existingDescriptor.fetchLimit = 1
+            if let existing = try context.fetch(existingDescriptor).first {
+                undo.updated = existing
+                undo.timestamp = existing.timestamp
+                undo.sourceApp = existing.sourceApp
+                existing.timestamp = Date()
+                existing.sourceApp = sourceApp
+            } else {
+                let item = ClipboardItem(content: image.label, sourceApp: sourceApp, timestamp: Date(),
+                                         imageData: image.png, thumbnailData: image.thumbnail, imageHash: image.hash)
+                context.insert(item)
+                undo.inserted = item
+            }
 
-        if (try? context.save()) != nil {
-            captureSubject.send()
+            try beforeSave?()
+            try context.save()
+        } catch {
+            undoCapture(undo, in: context)
+            return fail(error)
+        }
+
+        do {
+            try pruneOldItems(context: context)
+            if context.hasChanges { try context.save() }
+        } catch {
+            print("[ClipboardMonitor] prune failed (\(error)).")
+        }
+
+        reopenNotBefore = .distantPast
+        captureSubject.send()
+        return .commit(observedCount)
+    }
+
+    /// Write a transform only while the pasteboard still holds the change we saved.
+    /// A newer copy keeps its change count so the next poll records it.
+    private func publishTransform(_ transformed: String, original: String, observedCount: Int) -> Int {
+        guard transformed != original, pasteboard.changeCount == observedCount else { return observedCount }
+        pasteboard.clearContents()
+        pasteboard.setString(transformed, forType: .string)
+        return pasteboard.changeCount
+    }
+
+    private func undoCapture(_ undo: CaptureUndo, in context: ModelContext) {
+        if let inserted = undo.inserted {
+            context.delete(inserted)
+        }
+        if let updated = undo.updated {
+            updated.timestamp = undo.timestamp ?? updated.timestamp
+            updated.sourceApp = undo.sourceApp
         }
     }
 
-    private func isIgnored(_ sourceApp: String?, context: ModelContext) -> Bool {
-        guard let sourceApp, let ignoredApps = try? context.fetch(FetchDescriptor<IgnoredApp>()) else { return false }
+    private func fail(_ error: Error) -> RecordOutcome {
+        if Date() < reopenNotBefore {
+            return .retry(reopenDelay)
+        }
+        reopenNotBefore = Date().addingTimeInterval(reopenDelay)
+        print("[ClipboardMonitor] store failed (\(error)). Reopening.")
+        if let replacement = replaceStore?() {
+            setModelContext(replacement)
+        }
+        return .retry(0)
+    }
+
+    private func isIgnored(_ sourceApp: String?, context: ModelContext) throws -> Bool {
+        guard let sourceApp else { return false }
+        let ignoredApps = try context.fetch(FetchDescriptor<IgnoredApp>())
         return ignoredApps.contains { $0.isEnabled && (sourceApp == $0.bundleId || sourceApp.contains($0.bundleId)) }
     }
 
-    private func pruneOldItems(context: ModelContext) {
+    private func matchesIgnoredPattern(_ content: String, context: ModelContext) throws -> Bool {
+        let ignoredPatterns = try context.fetch(FetchDescriptor<IgnoredPattern>())
+        for ignoredPattern in ignoredPatterns where ignoredPattern.isEnabled {
+            if let regex = getRegex(for: ignoredPattern), content.contains(regex) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func pruneOldItems(context: ModelContext) throws {
         // Only prune unpinned items — pinned items are exempt from limits
         let descriptor = FetchDescriptor<ClipboardItem>(
             predicate: #Predicate { !$0.isPinned },
             sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
         )
-
-        guard let unpinnedItems = try? context.fetch(descriptor) else { return }
-
-        if unpinnedItems.count > maxItems {
-            let itemsToDelete = unpinnedItems.suffix(from: maxItems)
-            for item in itemsToDelete {
-                context.delete(item)
-            }
+        let unpinnedItems = try context.fetch(descriptor)
+        guard unpinnedItems.count > maxItems else { return }
+        for item in unpinnedItems.suffix(from: maxItems) {
+            context.delete(item)
         }
     }
 }

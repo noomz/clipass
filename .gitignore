@@ -19,3 +19,10 @@ Package.resolved
 
 # Python
 __pycache__/
+
+# Machine-local agent caches and approval records
+.pi/
+.audit/
+.omc/
+.superpowers/
+.planning/debug/

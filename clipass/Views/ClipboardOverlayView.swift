@@ -5,8 +5,25 @@ struct ClipboardOverlayView: View {
     // Passed in to avoid reaching the controller singleton during NSHostingView initialization.
     unowned let panel: OverlayPanel
     let monitor: ClipboardMonitor
+    var session: BrowserSession
     var onCopyAndClose: (ClipboardPayload) -> Void = { OverlayWindowController.shared.copyAndHide($0) }
     var onDismiss: () -> Void = { OverlayWindowController.shared.hide() }
+
+    @MainActor
+    init(panel: OverlayPanel, monitor: ClipboardMonitor, session: BrowserSession? = nil,
+         onCopyAndClose: ((ClipboardPayload) -> Void)? = nil,
+         onDismiss: (() -> Void)? = nil) {
+        self.panel = panel
+        self.monitor = monitor
+        let session = session ?? BrowserSession()
+        self.session = session
+        if let onCopyAndClose { self.onCopyAndClose = onCopyAndClose }
+        if let onDismiss { self.onDismiss = onDismiss }
+        _browser = State(initialValue: session.state)
+        _scrollAnchor = State(initialValue: session.scrollAnchor)
+        _editingItemID = State(initialValue: session.editorDraft?.itemID)
+        _editorContent = State(initialValue: session.editorDraft?.text ?? "")
+    }
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.modelContext) private var modelContext
@@ -93,14 +110,35 @@ struct ClipboardOverlayView: View {
 
     private func refreshTagLookup() {
         tagLookup = TagLookup.build(from: modelContext)
-        browser.replaceItems(browserItems)
+        adopt(browserItems)
         let descriptor = FetchDescriptor<Tag>(sortBy: [SortDescriptor(\.name)])
         allTags = (try? modelContext.fetch(descriptor)) ?? []
+    }
+
+    private func adopt(_ snapshots: [ClipboardBrowserState.Item]) {
+        let focus = browser.focus
+        session.adopt(snapshots, into: &browser)
+        if let draft = session.editorDraft,
+           !snapshots.isEmpty || !session.holdSavedItems,
+           !snapshots.contains(where: { $0.id == draft.itemID }) {
+            session.editorDraft = nil
+            editingItemID = nil
+            editorContent = ""
+        }
+        if focus != browser.focus { applyBrowserFocus() }
+    }
+
+    private func restoreBrowsing() {
+        scrollAnchor = session.scrollAnchor ?? browser.selectedID
+        refreshTagLookup()
+        applyBrowserFocus()
+        session.consumeRestore()
     }
 
     private func summon() {
         editingItemID = nil
         editorContent = ""
+        session.editorDraft = nil
         refreshTagLookup()
         browser.summon(items: browserItems)
         applyBrowserFocus()
@@ -141,7 +179,7 @@ struct ClipboardOverlayView: View {
         .environment(\.clipboardBrowserStyle, style)
         .onAppear {
             showContent = true
-            summon()
+            if session.restoreOnNextAppear { restoreBrowsing() } else { summon() }
         }
         .onReceive(NotificationCenter.default.publisher(for: .overlayWillShow, object: panel)) { _ in
             summon()
@@ -150,9 +188,13 @@ struct ClipboardOverlayView: View {
             if panel.isVisible { browser.noteCapture() }
         }
         .onChange(of: browserItems) { _, snapshots in
-            let focus = browser.focus
-            browser.replaceItems(snapshots)
-            if focus != browser.focus { applyBrowserFocus() }
+            adopt(snapshots)
+        }
+        .onChange(of: browser) { _, new in
+            session.persist(new)
+        }
+        .onChange(of: scrollAnchor) { _, id in
+            session.scrollAnchor = id
         }
     }
 
@@ -202,7 +244,7 @@ struct ClipboardOverlayView: View {
 
             if let editingID = editingItemID, results.contains(where: { $0.id == editingID }) {
                 InlineEditorPanel(
-                    content: $editorContent,
+                    content: editorText,
                     theme: theme,
                     onSave: commitEdit,
                     onCancel: cancelEdit
@@ -303,7 +345,7 @@ struct ClipboardOverlayView: View {
             .focusable()
             .focused($focusedArea, equals: .list)
             .onAppear {
-                if let id = selectedID { proxy.scrollTo(id, anchor: .top) }
+                if let id = scrollAnchor ?? selectedID { proxy.scrollTo(id, anchor: .top) }
             }
             .onChange(of: revealRequest) { _, _ in
                 if let id = selectedID { proxy.scrollTo(id, anchor: .top) }
@@ -326,9 +368,19 @@ struct ClipboardOverlayView: View {
         if let item = items.first(where: { $0.id == id }) { onCopyAndClose(item.payload) }
     }
 
+    private var editorText: Binding<String> {
+        Binding(get: { editorContent }, set: { text in
+            editorContent = text
+            if let id = editingItemID {
+                session.editorDraft = .init(itemID: id, text: text)
+            }
+        })
+    }
+
     private func enterEditMode(for item: ClipboardItem) {
         guard !item.isImage else { return }
         editorContent = item.content
+        session.editorDraft = .init(itemID: item.id, text: item.content)
         withAnimation(.easeOut(duration: 0.15)) {
             editingItemID = item.id
         }
@@ -346,6 +398,7 @@ struct ClipboardOverlayView: View {
     }
 
     private func cancelEdit() {
+        session.editorDraft = nil
         withAnimation(.easeOut(duration: 0.15)) {
             editingItemID = nil
         }
