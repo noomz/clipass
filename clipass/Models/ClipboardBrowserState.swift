@@ -122,6 +122,8 @@ struct ClipboardBrowserState: Equatable {
         visibleItems.first { $0.id == selectedID }
     }
 
+    var hasItems: Bool { !items.isEmpty }
+
     mutating func summon(items: [Item]) {
         self = Self(items: items)
     }
@@ -158,6 +160,15 @@ struct ClipboardBrowserState: Equatable {
         guard visibleItems.contains(where: { $0.id == id }) else { return }
         selectedID = id
         reconcileSelection()
+    }
+
+    /// Puts back the preview and the focus the user actually had, when that item is still visible.
+    mutating func restoreBrowsingChrome(from source: ClipboardBrowserState) {
+        guard let preferred = source.selectedID, visibleItems.contains(where: { $0.id == preferred }) else { return }
+        selectedID = preferred
+        guard source.presentation == .preview else { return }
+        presentation = .preview
+        focus = source.focus == .editor ? .list : source.focus
     }
 
     mutating func setFocus(_ focus: Focus) {
@@ -309,5 +320,58 @@ struct ClipboardBrowserState: Equatable {
             }
             return lhs.id.uuidString < rhs.id.uuidString
         }
+    }
+}
+
+/// Browsing state that survives a store rebind. The popover and overlay each keep their own.
+@MainActor
+final class BrowserSession {
+    struct EditorDraft: Equatable {
+        var itemID: UUID
+        var text: String
+    }
+
+    var state = ClipboardBrowserState()
+    var scrollAnchor: UUID?
+    var isVisible = false
+    var restoreOnNextAppear = false
+    /// Blocks an empty query flash from replacing a session that still has rows. Independent of the next-open summon.
+    var holdSavedItems = false
+    var preferredSelection: UUID?
+    var editorDraft: EditorDraft?
+    /// Clear Recent undo payload. View state dies when the store rebind recreates the browser.
+    var clearedHistory: ClearedClipboardHistory?
+    var historyNotice: String?
+
+    func noteRebind() {
+        restoreOnNextAppear = true
+        holdSavedItems = true
+    }
+
+    /// The replacement store has no rows. The next adopt may show the empty history.
+    func releaseHold() {
+        holdSavedItems = false
+    }
+
+    /// The recreated view has applied this session. The next real open summons instead of restoring.
+    func consumeRestore() {
+        restoreOnNextAppear = false
+    }
+
+    func persist(_ state: ClipboardBrowserState) {
+        if holdSavedItems, !state.hasItems, self.state.hasItems { return }
+        if state.hasItems { holdSavedItems = false }
+        self.state = state
+        if let id = state.selectedID { preferredSelection = id }
+    }
+
+    func adopt(_ snapshots: [ClipboardBrowserState.Item], into browser: inout ClipboardBrowserState) {
+        if snapshots.isEmpty, holdSavedItems, state.hasItems { return }
+        let restoring = holdSavedItems
+        browser.replaceItems(snapshots)
+        if restoring {
+            browser.restoreBrowsingChrome(from: state)
+        }
+        holdSavedItems = false
     }
 }

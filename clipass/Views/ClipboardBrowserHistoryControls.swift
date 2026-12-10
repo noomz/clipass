@@ -24,12 +24,22 @@ struct ClipboardBrowserOverflow<Items: View>: View {
 struct ClipboardBrowserHistoryControls: ViewModifier {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.clipboardBrowserStyle) private var style
+    var session: BrowserSession
     let isConfirming: Bool
     let dismissConfirmation: () -> Void
     let historyChanged: () -> Void
 
     @State private var cleared: ClearedClipboardHistory?
     @State private var errorMessage: String?
+
+    init(session: BrowserSession, isConfirming: Bool, dismissConfirmation: @escaping () -> Void, historyChanged: @escaping () -> Void) {
+        self.session = session
+        self.isConfirming = isConfirming
+        self.dismissConfirmation = dismissConfirmation
+        self.historyChanged = historyChanged
+        _cleared = State(initialValue: session.clearedHistory)
+        _errorMessage = State(initialValue: session.historyNotice)
+    }
 
     func body(content: Content) -> some View {
         VStack(spacing: 0) {
@@ -43,6 +53,8 @@ struct ClipboardBrowserHistoryControls: ViewModifier {
                     Button {
                         cleared = nil
                         errorMessage = nil
+                        session.clearedHistory = nil
+                        session.historyNotice = nil
                     } label: {
                         Image(systemName: "xmark")
                     }
@@ -85,11 +97,19 @@ struct ClipboardBrowserHistoryControls: ViewModifier {
         dismissConfirmation()
         do {
             let history = try ClearedClipboardHistory.clear(in: modelContext)
-            if history.count > 0 { cleared = history }
             errorMessage = nil
+            session.historyNotice = nil
+            if history.count > 0 {
+                cleared = history
+                session.clearedHistory = history
+            } else {
+                cleared = nil
+                session.clearedHistory = nil
+            }
             historyChanged()
         } catch {
             errorMessage = "Couldn’t clear recent history."
+            session.historyNotice = errorMessage
         }
     }
 
@@ -98,10 +118,13 @@ struct ClipboardBrowserHistoryControls: ViewModifier {
         do {
             try cleared.restore(in: modelContext)
             self.cleared = nil
+            session.clearedHistory = nil
             errorMessage = nil
+            session.historyNotice = nil
             historyChanged()
         } catch {
             errorMessage = "Couldn’t restore recent history."
+            session.historyNotice = errorMessage
         }
     }
 }
