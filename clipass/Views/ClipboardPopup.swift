@@ -19,11 +19,25 @@ private func perfLog(_ msg: String) -> Bool {
 
 struct ClipboardPopup: View {
     var monitor: ClipboardMonitor
+    var session: BrowserSession
     var onCopyAndClose: (ClipboardPayload) -> Void = { payload in
         payload.write(to: .general)
         ClipboardPopupToggle.toggle()
     }
     var onDismiss: () -> Void = { ClipboardPopupToggle.toggle() }
+
+    @MainActor
+    init(monitor: ClipboardMonitor, session: BrowserSession? = nil,
+         onCopyAndClose: ((ClipboardPayload) -> Void)? = nil,
+         onDismiss: (() -> Void)? = nil) {
+        self.monitor = monitor
+        let session = session ?? BrowserSession()
+        self.session = session
+        if let onCopyAndClose { self.onCopyAndClose = onCopyAndClose }
+        if let onDismiss { self.onDismiss = onDismiss }
+        _browser = State(initialValue: session.state)
+        _scrollAnchor = State(initialValue: session.scrollAnchor)
+    }
     @Environment(\.modelContext) private var modelContext
     @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var colorScheme
@@ -90,7 +104,20 @@ struct ClipboardPopup: View {
 
     private func refreshTagLookup() {
         tagLookup = TagLookup.build(from: modelContext)
-        browser.replaceItems(browserItems)
+        adopt(browserItems)
+    }
+
+    private func adopt(_ snapshots: [ClipboardBrowserState.Item]) {
+        let focus = browser.focus
+        session.adopt(snapshots, into: &browser)
+        if focus != browser.focus { applyBrowserFocus() }
+    }
+
+    private func restoreBrowsing() {
+        scrollAnchor = session.scrollAnchor ?? browser.selectedID
+        refreshTagLookup()
+        applyBrowserFocus()
+        session.consumeRestore()
     }
 
     private func summon() {
@@ -145,7 +172,10 @@ struct ClipboardPopup: View {
         .background {
             ClipboardPopupPresence { visible in
                 isVisible = visible
-                if visible { summon() }
+                session.isVisible = visible
+                if visible {
+                    if session.restoreOnNextAppear { restoreBrowsing() } else { summon() }
+                }
             }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -155,10 +185,14 @@ struct ClipboardPopup: View {
         }
         .onChange(of: browserItems) { _, snapshots in
             let selectedID = browser.selectedID
-            let focus = browser.focus
-            browser.replaceItems(snapshots)
+            adopt(snapshots)
             if selectedID != browser.selectedID { revealRequest = UUID() }
-            if focus != browser.focus { applyBrowserFocus() }
+        }
+        .onChange(of: browser) { _, new in
+            session.persist(new)
+        }
+        .onChange(of: scrollAnchor) { _, id in
+            session.scrollAnchor = id
         }
     }
 
@@ -250,7 +284,7 @@ struct ClipboardPopup: View {
             .focusable()
             .focused($focusedArea, equals: .list)
             .onAppear {
-                if let id = browser.selectedID { proxy.scrollTo(id, anchor: .top) }
+                if let id = scrollAnchor ?? browser.selectedID { proxy.scrollTo(id, anchor: .top) }
             }
             .onChange(of: revealRequest) { _, _ in
                 if let id = browser.selectedID { proxy.scrollTo(id, anchor: .top) }

@@ -120,15 +120,20 @@ final class OverlayWindowController {
 
     private let panel: OverlayPanel
     private var previousApp: NSRunningApplication?
+    var isPanelVisible: Bool { panel.isVisible }
+
+    func bindStore() {
+        let overlayView = ClipboardOverlayView(panel: panel, monitor: AppServices.shared.clipboardMonitor,
+                                               session: AppServices.shared.overlaySession)
+            .modelContext(AppServices.shared.modelContainer.mainContext)
+            .environment(AppServices.shared.themeManager)
+        panel.host(overlayView)
+    }
 
     private init() {
         panel = OverlayPanel()
 
-        // Inject the real overlay UI with model context and theme from AppServices.
-        let overlayView = ClipboardOverlayView(panel: panel, monitor: AppServices.shared.clipboardMonitor)
-            .modelContext(AppServices.shared.modelContainer.mainContext)
-            .environment(AppServices.shared.themeManager)
-        panel.host(overlayView)
+        bindStore()
 
         // Observe resignKey notification to restore focus to the previous app.
         NotificationCenter.default.addObserver(
