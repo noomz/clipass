@@ -72,9 +72,8 @@ struct ClipboardOverlayView: View {
     }
 
     private func openTab(_ tab: ClipboardBrowserState.Tab) {
+        cancelEdit()
         browser.openTab(tab)
-        editingItemID = nil
-        editorContent = ""
         applyBrowserFocus()
         revealRequest = UUID()
     }
@@ -130,6 +129,9 @@ struct ClipboardOverlayView: View {
 
     private func restoreBrowsing() {
         scrollAnchor = session.scrollAnchor ?? browser.selectedID
+        if (try? modelContext.fetchCount(FetchDescriptor<ClipboardItem>())) == 0 {
+            session.releaseHold()
+        }
         refreshTagLookup()
         applyBrowserFocus()
         session.consumeRestore()
@@ -260,7 +262,7 @@ struct ClipboardOverlayView: View {
             }
         }
         .clipboardShortcutHelp(isPresented: browser.transientLayer == .help, close: closeHelp)
-        .modifier(ClipboardBrowserHistoryControls(isConfirming: browser.transientLayer == .confirmation,
+        .modifier(ClipboardBrowserHistoryControls(session: session, isConfirming: browser.transientLayer == .confirmation,
                                                   dismissConfirmation: dismissConfirmation, historyChanged: refreshTagLookup))
         .background { ClipboardBrowserKeyboard(focus: contentFocus, action: handleKey) }
         .animation(.easeOut(duration: 0.15), value: editingItemID)

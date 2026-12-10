@@ -115,6 +115,9 @@ struct ClipboardPopup: View {
 
     private func restoreBrowsing() {
         scrollAnchor = session.scrollAnchor ?? browser.selectedID
+        if (try? modelContext.fetchCount(FetchDescriptor<ClipboardItem>())) == 0 {
+            session.releaseHold()
+        }
         refreshTagLookup()
         applyBrowserFocus()
         session.consumeRestore()
@@ -162,7 +165,7 @@ struct ClipboardPopup: View {
                                    unseenCaptureCount: browser.unseenCaptureCount, jumpToLatest: summon)
         }
         .clipboardShortcutHelp(isPresented: browser.transientLayer == .help, close: closeHelp)
-        .modifier(ClipboardBrowserHistoryControls(isConfirming: browser.transientLayer == .confirmation,
+        .modifier(ClipboardBrowserHistoryControls(session: session, isConfirming: browser.transientLayer == .confirmation,
                                                   dismissConfirmation: dismissConfirmation, historyChanged: refreshTagLookup))
         .background { ClipboardBrowserKeyboard(focus: contentFocus, action: handleKey) }
         .environment(\.clipboardBrowserStyle, style)

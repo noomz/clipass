@@ -12,6 +12,13 @@ struct CapturedImage: Equatable {
 enum CapturedPayload: Equatable {
     case text(String)
     case image(CapturedImage)
+
+    var storedBytes: Int {
+        switch self {
+        case .text(let text): text.utf8.count
+        case .image(let image): image.png.count + image.thumbnail.count
+        }
+    }
 }
 
 /// Reads what clipass stores from a pasteboard. Safe off the main queue.

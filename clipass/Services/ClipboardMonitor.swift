@@ -110,6 +110,17 @@ class ClipboardMonitor {
     /// Test hook. Runs on the poll queue after a copy has been stored for saving.
     var afterPollSample: (() -> Void)?
 
+    /// Sample time for a queued copy. A later retry keeps this instead of the time the save lands.
+    var clock: () -> Date = { Date() }
+
+    /// Test hook. Polling still queues copies while saves are suspended.
+    var savesEnabled = true
+
+    /// Oldest queued copies are dropped once the inbox passes this size or `maxItems`.
+    /// The capture currently being saved is kept so its retry can finish.
+    static let pendingByteBudget = 64 * 1024 * 1024
+    var pendingByteBudget = ClipboardMonitor.pendingByteBudget
+
     // MARK: - Sleep / Wake handling
 
     /// Subscribe to system sleep/wake notifications to safely pause and
@@ -198,6 +209,7 @@ class ClipboardMonitor {
         let changeCount: Int
         let payload: CapturedPayload
         let sourceApp: String?
+        let capturedAt: Date
     }
 
     private struct CaptureUndo {
@@ -227,22 +239,37 @@ class ClipboardMonitor {
         let skipped = pasteboard.types?.contains { ignoredTypes.contains($0.rawValue) } ?? false
         let read = skipped ? nil : ClipboardCapture.read(from: pasteboard)
         let sourceApp = read == nil ? nil : frontmostBundleID()
+        let capturedAt = read == nil ? nil : clock()
         var sampled = false
         changeCountLock.lock()
         if pasteboardCount != readThrough {
             readThrough = pasteboardCount
-            if let read, !inbox.contains(where: { $0.changeCount == pasteboardCount }) {
-                inbox.append(PendingCapture(changeCount: pasteboardCount, payload: read, sourceApp: sourceApp))
-                sampled = true
+            if let read, let capturedAt, !inbox.contains(where: { $0.changeCount == pasteboardCount }) {
+                inbox.append(PendingCapture(changeCount: pasteboardCount, payload: read, sourceApp: sourceApp, capturedAt: capturedAt))
+                trimInbox()
+                sampled = inbox.contains { $0.changeCount == pasteboardCount }
             }
         }
         changeCountLock.unlock()
         if sampled { afterPollSample?() }
     }
 
+    /// Drops the oldest queued copy that is not the in-flight save until the inbox fits.
+    /// A single capture larger than the budget is dropped too, unless it is already being saved.
+    private func trimInbox() {
+        let protected = acceptInFlight ? inbox.first?.changeCount : nil
+        while inboxExceedsBudget, let index = inbox.firstIndex(where: { $0.changeCount != protected }) {
+            inbox.remove(at: index)
+        }
+    }
+
+    private var inboxExceedsBudget: Bool {
+        inbox.count > maxItems || inbox.reduce(0) { $0 + $1.payload.storedBytes } > pendingByteBudget
+    }
+
     private func beginNextSave() {
         changeCountLock.lock()
-        guard !acceptInFlight, Date() >= retryNotBefore, let next = inbox.first else {
+        guard savesEnabled, !acceptInFlight, Date() >= retryNotBefore, let next = inbox.first else {
             changeCountLock.unlock()
             return
         }
@@ -254,9 +281,9 @@ class ClipboardMonitor {
             let outcome: RecordOutcome
             switch next.payload {
             case .text(let content):
-                outcome = self.recordText(content, sourceApp: next.sourceApp, observedCount: next.changeCount)
+                outcome = self.recordText(content, sourceApp: next.sourceApp, observedCount: next.changeCount, capturedAt: next.capturedAt)
             case .image(let image):
-                outcome = self.recordImage(image, sourceApp: next.sourceApp, observedCount: next.changeCount)
+                outcome = self.recordImage(image, sourceApp: next.sourceApp, observedCount: next.changeCount, capturedAt: next.capturedAt)
             }
             self.apply(outcome, capture: next)
         }
@@ -284,17 +311,22 @@ class ClipboardMonitor {
         if saved { beginNextSave() }
     }
 
-    private func recordText(_ content: String, sourceApp: String?, observedCount: Int) -> RecordOutcome {
+    private func recordText(_ content: String, sourceApp: String?, observedCount: Int, capturedAt: Date) -> RecordOutcome {
         guard let context = modelContext else { return .retry(0) }
         let transformedContent = transformEngine?.transform(content, sourceApp: sourceApp) ?? content
         do {
             if try isIgnored(sourceApp, context: context) || (try matchesIgnoredPattern(transformedContent, context: context)) {
                 reopenNotBefore = .distantPast
-                return .commit(publishTransform(transformedContent, original: content, observedCount: observedCount))
+                let published = publishTransform(transformedContent, original: content, observedCount: observedCount)
+                notePublished(published, replacing: observedCount)
+                return .commit(published)
             }
         } catch {
             return fail(error)
         }
+
+        let published = publishTransform(transformedContent, original: content, observedCount: observedCount)
+        notePublished(published, replacing: observedCount)
 
         var undo = CaptureUndo()
         do {
@@ -310,10 +342,10 @@ class ClipboardMonitor {
                 undo.updated = existing
                 undo.timestamp = existing.timestamp
                 undo.sourceApp = existing.sourceApp
-                existing.timestamp = Date()
+                existing.timestamp = capturedAt
                 existing.sourceApp = sourceApp
             } else {
-                let item = ClipboardItem(content: transformedContent, sourceApp: sourceApp, timestamp: Date())
+                let item = ClipboardItem(content: transformedContent, sourceApp: sourceApp, timestamp: capturedAt)
                 context.insert(item)
                 undo.inserted = item
             }
@@ -337,11 +369,11 @@ class ClipboardMonitor {
         reopenNotBefore = .distantPast
         captureSubject.send()
         hookEngine?.executeHooks(content: transformedContent, sourceApp: sourceApp)
-        return .commit(publishTransform(transformedContent, original: content, observedCount: observedCount))
+        return .commit(published)
     }
 
     // Transforms would rewrite the pasteboard as text, and patterns and hooks expect text, so images skip all three.
-    private func recordImage(_ image: CapturedImage, sourceApp: String?, observedCount: Int) -> RecordOutcome {
+    private func recordImage(_ image: CapturedImage, sourceApp: String?, observedCount: Int, capturedAt: Date) -> RecordOutcome {
         guard let context = modelContext else { return .retry(0) }
         do {
             if try isIgnored(sourceApp, context: context) {
@@ -361,10 +393,10 @@ class ClipboardMonitor {
                 undo.updated = existing
                 undo.timestamp = existing.timestamp
                 undo.sourceApp = existing.sourceApp
-                existing.timestamp = Date()
+                existing.timestamp = capturedAt
                 existing.sourceApp = sourceApp
             } else {
-                let item = ClipboardItem(content: image.label, sourceApp: sourceApp, timestamp: Date(),
+                let item = ClipboardItem(content: image.label, sourceApp: sourceApp, timestamp: capturedAt,
                                          imageData: image.png, thumbnailData: image.thumbnail, imageHash: image.hash)
                 context.insert(item)
                 undo.inserted = item
@@ -389,13 +421,22 @@ class ClipboardMonitor {
         return .commit(observedCount)
     }
 
-    /// Write a transform only while the pasteboard still holds the change we saved.
+    /// Write a transform only while the pasteboard still holds the sampled copy.
     /// A newer copy keeps its change count so the next poll records it.
     private func publishTransform(_ transformed: String, original: String, observedCount: Int) -> Int {
         guard transformed != original, pasteboard.changeCount == observedCount else { return observedCount }
         pasteboard.clearContents()
         pasteboard.setString(transformed, forType: .string)
         return pasteboard.changeCount
+    }
+
+    /// Our own transform write must not come back through the inbox as a new copy.
+    private func notePublished(_ published: Int, replacing observedCount: Int) {
+        guard published != observedCount else { return }
+        changeCountLock.lock()
+        if published > readThrough { readThrough = published }
+        inbox.removeAll { $0.changeCount == published }
+        changeCountLock.unlock()
     }
 
     private func undoCapture(_ undo: CaptureUndo, in context: ModelContext) {

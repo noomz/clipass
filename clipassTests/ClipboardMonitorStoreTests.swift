@@ -291,13 +291,205 @@ final class ClipboardMonitorStoreTests: XCTestCase {
         let insertedID = UUID()
         sourceContext.insert(IgnoredApp(id: insertedID, bundleId: "com.clipass.inserted", name: "Inserted"))
 
-        UnsavedEdits.carry(from: sourceContext, to: destinationContext)
+        try UnsavedEdits.carry(from: sourceContext, to: destinationContext)
 
         let apps = try destinationContext.fetch(FetchDescriptor<IgnoredApp>(sortBy: [SortDescriptor(\.bundleId)]))
         XCTAssertEqual(apps.map(\.bundleId), ["com.clipass.edited", "com.clipass.inserted"])
         XCTAssertEqual(apps.first { $0.id == editedID }?.name, "New")
         XCTAssertEqual(apps.first { $0.id == editedID }?.isEnabled, false)
         XCTAssertEqual(apps.first { $0.id == insertedID }?.name, "Inserted")
+    }
+
+    func testCarryMovesTagsAndAssignments() throws {
+        let source = try Self.makeContainer(name: "clipass-test-tags-source")
+        let destination = try Self.makeContainer(name: "clipass-test-tags-destination")
+        let sourceContext = source.mainContext
+        let destinationContext = destination.mainContext
+        sourceContext.autosaveEnabled = false
+        destinationContext.autosaveEnabled = false
+
+        let keptID = UUID()
+        let doomedID = UUID()
+        let freshID = UUID()
+        let itemID = UUID()
+        sourceContext.insert(Tag(id: keptID, name: "Old", colorHex: "#010101"))
+        sourceContext.insert(Tag(id: doomedID, name: "Gone", colorHex: "#020202"))
+        sourceContext.insert(ClipboardItem(id: itemID, content: "tagged"))
+        destinationContext.insert(Tag(id: keptID, name: "Old", colorHex: "#010101"))
+        destinationContext.insert(Tag(id: doomedID, name: "Gone", colorHex: "#020202"))
+        destinationContext.insert(ClipboardItem(id: itemID, content: "tagged"))
+        try sourceContext.save()
+        try destinationContext.save()
+
+        let kept = try sourceContext.fetch(FetchDescriptor<Tag>()).first { $0.id == keptID }
+        kept?.name = "New"
+        kept?.colorHex = "#030303"
+        if let kept, let item = try sourceContext.fetch(FetchDescriptor<ClipboardItem>()).first(where: { $0.id == itemID }) {
+            item.tags = [kept]
+        }
+        if let doomed = try sourceContext.fetch(FetchDescriptor<Tag>()).first(where: { $0.id == doomedID }) {
+            sourceContext.delete(doomed)
+        }
+        sourceContext.insert(Tag(id: freshID, name: "Fresh", colorHex: "#040404"))
+
+        try UnsavedEdits.carry(from: sourceContext, to: destinationContext)
+
+        let tags = try destinationContext.fetch(FetchDescriptor<Tag>(sortBy: [SortDescriptor(\.name)]))
+        XCTAssertEqual(tags.map(\.name), ["Fresh", "New"])
+        XCTAssertEqual(tags.map(\.id), [freshID, keptID])
+        XCTAssertEqual(tags.first { $0.id == keptID }?.colorHex, "#030303")
+        let copied = try destinationContext.fetch(FetchDescriptor<ClipboardItem>()).first { $0.id == itemID }
+        XCTAssertEqual(Set(copied?.tags.map(\.id) ?? []), [keptID])
+    }
+
+    func testFailedEditReplayKeepsTheCurrentContext() throws {
+        let source = try ModelContainer(
+            for: Hook.self,
+            configurations: ModelConfiguration("clipass-test-replay-source", isStoredInMemoryOnly: true)
+        )
+        let destination = try ModelContainer(
+            for: IgnoredApp.self,
+            configurations: ModelConfiguration("clipass-test-replay-destination", isStoredInMemoryOnly: true)
+        )
+        let sourceContext = source.mainContext
+        sourceContext.autosaveEnabled = false
+        let hookID = UUID()
+        sourceContext.insert(Hook(id: hookID, name: "Old", pattern: "a", command: "echo"))
+        try sourceContext.save()
+        let hook = try sourceContext.fetch(FetchDescriptor<Hook>()).first { $0.id == hookID }
+        hook?.name = "New"
+
+        let opened = UnsavedEdits.reopen(source: sourceContext, opening: { destination.mainContext })
+
+        XCTAssertNil(opened)
+        XCTAssertEqual(hook?.name, "New")
+        XCTAssertTrue(sourceContext.hasChanges)
+    }
+
+    func testQueuedCopyKeepsTheSampleTime() throws {
+        let pasteboard = namedPasteboard()
+        let container = try Self.makeContainer(name: "clipass-test-sample-time")
+        let context = container.mainContext
+        let monitor = ClipboardMonitor(pasteboard: pasteboard)
+        monitor.setModelContext(context)
+        monitor.savesEnabled = false
+        let sampled = Date(timeIntervalSince1970: 1_700_000_000)
+        var now = sampled
+        monitor.clock = { now }
+
+        let token = "clipass-when-\(UUID().uuidString)"
+        ClipboardPayload.text(token).write(to: pasteboard)
+        monitor.poll()
+        now = sampled.addingTimeInterval(3600)
+        monitor.savesEnabled = true
+        monitor.poll()
+        pumpUntil { ((try? self.texts(in: context)) ?? []).contains(token) }
+
+        let items = try context.fetch(FetchDescriptor<ClipboardItem>())
+        XCTAssertEqual(items.map(\.content), [token])
+        XCTAssertEqual(items.map(\.timestamp), [sampled])
+    }
+
+    func testPendingQueueDropsTheOldestCopyPastTheByteBudget() throws {
+        let pasteboard = namedPasteboard()
+        let container = try Self.makeContainer(name: "clipass-test-budget")
+        let context = container.mainContext
+        let monitor = ClipboardMonitor(pasteboard: pasteboard)
+        monitor.setModelContext(context)
+        monitor.savesEnabled = false
+        monitor.pendingByteBudget = 20
+        var sample = Date(timeIntervalSince1970: 1_700_000_000)
+        monitor.clock = {
+            defer { sample = sample.addingTimeInterval(10) }
+            return sample
+        }
+        let keptOlder = "bbbbbbbbbb"
+        let keptNewer = "cccccccccc"
+        ClipboardPayload.text("aaaaaaaaaa").write(to: pasteboard)
+        monitor.poll()
+        ClipboardPayload.text(keptOlder).write(to: pasteboard)
+        monitor.poll()
+        ClipboardPayload.text(keptNewer).write(to: pasteboard)
+        monitor.poll()
+        monitor.savesEnabled = true
+        monitor.poll()
+        pumpUntil { ((try? self.texts(in: context)) ?? []).count >= 2 }
+
+        XCTAssertEqual(try texts(in: context), [keptOlder, keptNewer])
+    }
+
+    func testInFlightSaveSurvivesQueueOverflow() throws {
+        let pasteboard = namedPasteboard()
+        let container = try Self.makeContainer(name: "clipass-test-budget-inflight")
+        let context = container.mainContext
+        let monitor = ClipboardMonitor(pasteboard: pasteboard)
+        monitor.setModelContext(context)
+        monitor.pendingByteBudget = 20
+        let first = "aaaaaaaaaa"
+        let third = "cccccccccc"
+        let probe = StoreProbe()
+        monitor.beforeSave = {
+            guard !probe.plantedNewerCopy else { return }
+            probe.plantedNewerCopy = true
+            ClipboardPayload.text("bbbbbbbbbb").write(to: pasteboard)
+            monitor.poll()
+            ClipboardPayload.text(third).write(to: pasteboard)
+            monitor.poll()
+        }
+        ClipboardPayload.text(first).write(to: pasteboard)
+        monitor.poll()
+        pumpUntil { ((try? self.texts(in: context)) ?? []).count >= 2 }
+
+        XCTAssertEqual(try texts(in: context), [first, third])
+    }
+
+    func testTransformPublishesBeforeTheHistorySave() throws {
+        let pasteboard = namedPasteboard()
+        let container = try Self.makeContainer(name: "clipass-test-publish-early")
+        let context = container.mainContext
+        let engine = TransformEngine()
+        engine.setModelContext(context)
+        context.insert(TransformRule(name: "Clean", pattern: "RAWTOKEN", replacement: "CLEANTKN"))
+        try context.save()
+
+        let monitor = ClipboardMonitor(pasteboard: pasteboard)
+        monitor.setModelContext(context)
+        monitor.setTransformEngine(engine)
+        let probe = StoreProbe(failures: 1)
+        let original = "RAWTOKEN-\(UUID().uuidString)"
+        let transformed = "CLEANTKN-\(suffix(of: original))"
+        monitor.beforeSave = {
+            if probe.failures > 0 {
+                probe.failures -= 1
+                probe.plantedNewerCopy = pasteboard.string(forType: .string) == transformed
+                throw ForcedStoreFailure()
+            }
+        }
+        monitor.start()
+        defer { monitor.stop() }
+
+        ClipboardPayload.text(original).write(to: pasteboard)
+        pumpUntil { ((try? self.texts(in: context)) ?? []).contains(transformed) }
+
+        XCTAssertTrue(probe.plantedNewerCopy)
+        XCTAssertEqual(pasteboard.string(forType: .string), transformed)
+        XCTAssertEqual(try texts(in: context), [transformed])
+    }
+
+    func testClearUndoSurvivesRebind() throws {
+        let container = try Self.makeContainer(name: "clipass-test-undo")
+        let context = container.mainContext
+        context.insert(ClipboardItem(content: "gone"))
+        try context.save()
+        let session = BrowserSession()
+        session.clearedHistory = try ClearedClipboardHistory.clear(in: context)
+        session.noteRebind()
+
+        XCTAssertEqual(session.clearedHistory?.count, 1)
+        XCTAssertEqual(try texts(in: context), [])
+        let restored = try Self.makeContainer(name: "clipass-test-undo-restored")
+        try session.clearedHistory?.restore(in: restored.mainContext)
+        XCTAssertEqual(try texts(in: restored.mainContext), ["gone"])
     }
 
     func testBrowserSessionKeepsStateAcrossAnEmptyFlash() {
@@ -347,20 +539,70 @@ final class ClipboardMonitorStoreTests: XCTestCase {
         XCTAssertEqual(degraded.selectedID, pinnedID)
         XCTAssertEqual(degraded.presentation, .preview)
         XCTAssertEqual(degraded.focus, .preview)
+        XCTAssertFalse(session.holdSavedItems)
 
         session.consumeRestore()
         XCTAssertFalse(session.restoreOnNextAppear)
-        XCTAssertTrue(session.holdSavedItems)
-        session.persist(ClipboardBrowserState())
-        XCTAssertEqual(session.state.presentation, .preview)
-        XCTAssertEqual(session.state.selectedID, pinnedID)
+
+        var cleared = degraded
+        session.adopt([], into: &cleared)
+        XCTAssertNil(cleared.selectedID)
+        XCTAssertEqual(cleared.emptyState, .noMatches)
 
         session.persist(degraded)
-        XCTAssertFalse(session.holdSavedItems)
         XCTAssertFalse(session.restoreOnNextAppear)
         XCTAssertEqual(session.state.presentation, .preview)
         XCTAssertEqual(session.state.selectedID, pinnedID)
         XCTAssertEqual(session.scrollAnchor, pinnedID)
+    }
+
+    func testCaptureKeepsSearchFocusWhilePreviewStaysOpen() {
+        let pinnedID = UUID()
+        let pinned = ClipboardBrowserState.Item(
+            id: pinnedID, content: "kept pinned", timestamp: Date(), isPinned: true, tagNames: []
+        )
+        var browsing = ClipboardBrowserState(items: [pinned])
+        browsing.handle(.togglePreview, isActiveInterface: true)
+        browsing.handle(.focusSearch, isActiveInterface: true)
+
+        let session = BrowserSession()
+        session.persist(browsing)
+        session.noteRebind()
+
+        var degraded = session.state
+        degraded.replaceItems([])
+        session.adopt([pinned], into: &degraded)
+        XCTAssertEqual(degraded.presentation, .preview)
+        XCTAssertEqual(degraded.focus, .search)
+        XCTAssertFalse(session.holdSavedItems)
+
+        let newest = ClipboardBrowserState.Item(
+            id: UUID(), content: "newest", timestamp: Date().addingTimeInterval(10), isPinned: false, tagNames: []
+        )
+        session.adopt([newest, pinned], into: &degraded)
+        XCTAssertEqual(degraded.presentation, .preview)
+        XCTAssertEqual(degraded.focus, .search)
+        XCTAssertEqual(degraded.selectedID, pinnedID)
+    }
+
+    func testEmptyStoreReleasesTheHeldRows() {
+        let pinned = ClipboardBrowserState.Item(
+            id: UUID(), content: "kept", timestamp: Date(), isPinned: false, tagNames: []
+        )
+        var browsing = ClipboardBrowserState(items: [pinned])
+        let session = BrowserSession()
+        session.persist(browsing)
+        session.noteRebind()
+
+        session.adopt([], into: &browsing)
+        XCTAssertEqual(browsing.selectedID, pinned.id)
+        XCTAssertTrue(session.holdSavedItems)
+
+        session.releaseHold()
+        session.adopt([], into: &browsing)
+        XCTAssertNil(browsing.selectedID)
+        XCTAssertEqual(browsing.emptyState, .history)
+        XCTAssertFalse(session.holdSavedItems)
     }
 
     private static func makeContainer(name: String) throws -> ModelContainer {
