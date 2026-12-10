@@ -1,5 +1,17 @@
 # Release Notes
 
+## v1.8.2
+
+Clipboard capture keeps going when the history store connection breaks.
+
+### Fixes
+
+- **Capture resumes** — a copy that fails to save stays queued. If the database connection can no longer see its tables, clipass opens a new connection to the same store and keeps recording. Existing history, pins, and tags stay on disk.
+- **Unsaved edits come along** — settings and tag changes that were not saved yet move onto the new connection. If replaying them fails, the current connection stays in place.
+- **An open window keeps its place** — search, the selected item, and a pending Clear Recent undo survive the reconnect.
+
+---
+
 ## v1.8.0
 
 Drag a history row into another app.
