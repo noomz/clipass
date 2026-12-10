@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import Observation
 import KeyboardShortcuts
 
 extension KeyboardShortcuts.Name {
@@ -9,20 +10,29 @@ extension KeyboardShortcuts.Name {
 
 // Singleton to hold services and ensure single initialization
 @MainActor
+@Observable
 final class AppServices {
     static let shared = AppServices()
 
-    let modelContainer: ModelContainer
+    var modelContainer: ModelContainer
+    /// Bumped when the store connection is replaced so SwiftUI rebuilds queries against the new context.
+    var storeGeneration = 0
     let clipboardMonitor = ClipboardMonitor()
     let transformEngine = TransformEngine()
     let hookEngine = HookEngine()
     let themeManager = ThemeManager()
+    let popupSession = BrowserSession()
+    let overlaySession = BrowserSession()
 
     private var isInitialized = false
 
+    private static func openContainer() throws -> ModelContainer {
+        try ModelContainer(for: ClipboardItem.self, TransformRule.self, Hook.self, IgnoredApp.self, IgnoredPattern.self, RedactionPattern.self, ContextAction.self, Tag.self)
+    }
+
     private init() {
         do {
-            modelContainer = try ModelContainer(for: ClipboardItem.self, TransformRule.self, Hook.self, IgnoredApp.self, IgnoredPattern.self, RedactionPattern.self, ContextAction.self, Tag.self)
+            modelContainer = try Self.openContainer()
         } catch {
             // Migration failed — delete corrupt store and retry
             let storeURL = URL.applicationSupportDirectory.appending(path: "default.store")
@@ -31,7 +41,7 @@ final class AppServices {
                 try? FileManager.default.removeItem(at: url)
             }
             do {
-                modelContainer = try ModelContainer(for: ClipboardItem.self, TransformRule.self, Hook.self, IgnoredApp.self, IgnoredPattern.self, RedactionPattern.self, ContextAction.self, Tag.self)
+                modelContainer = try Self.openContainer()
             } catch {
                 fatalError("Failed to create ModelContainer even after resetting store: \(error)")
             }
@@ -54,6 +64,7 @@ final class AppServices {
         hookEngine.setModelContext(context)
         clipboardMonitor.setTransformEngine(transformEngine)
         clipboardMonitor.setHookEngine(hookEngine)
+        clipboardMonitor.replaceStore = { AppServices.shared.replaceBrokenStore() }
 
         TransformEngine.createDefaultRulesIfNeeded(context: context)
         DisplayFormatter.createDefaultPatternsIfNeeded(context: context)
@@ -76,6 +87,21 @@ final class AppServices {
 
         // Start Sparkle at launch so scheduled update checks run without opening Settings.
         _ = UpdateSettings.shared
+    }
+
+    /// Opens a new connection to the same store. A restart is what recovers a connection that can no longer see its tables.
+    func replaceBrokenStore() -> ModelContext? {
+        let source = modelContainer.mainContext
+        guard let container = try? Self.openContainer(),
+              let context = UnsavedEdits.reopen(source: source, opening: { container.mainContext }) else { return nil }
+        if popupSession.isVisible { popupSession.noteRebind() }
+        if OverlayWindowController.shared.isPanelVisible { overlaySession.noteRebind() }
+        modelContainer = container
+        storeGeneration += 1
+        transformEngine.setModelContext(context)
+        hookEngine.setModelContext(context)
+        OverlayWindowController.shared.bindStore()
+        return context
     }
 
     private func startAutoCleanupTimer() {
@@ -108,7 +134,7 @@ final class AppServices {
 
 @main
 struct clipassApp: App {
-    private var services = AppServices.shared
+    @State private var services = AppServices.shared
 
     init() {
         // Prevent macOS from automatically terminating the app
@@ -128,7 +154,8 @@ struct clipassApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            ClipboardPopup(monitor: services.clipboardMonitor)
+            ClipboardPopup(monitor: services.clipboardMonitor, session: services.popupSession)
+                .id(services.storeGeneration)
                 .modelContext(services.modelContainer.mainContext)
         } label: {
             Image(nsImage: Self.menuBarIcon)
@@ -138,6 +165,7 @@ struct clipassApp: App {
 
         Window("Settings", id: "settings") {
             SettingsView()
+                .id(services.storeGeneration)
                 .modelContext(services.modelContainer.mainContext)
                 .environment(services.themeManager)
         }
