@@ -162,13 +162,13 @@ struct ClipboardBrowserState: Equatable {
         reconcileSelection()
     }
 
-    /// Puts back the preview and focus that an empty item list cleared, when that item is still visible.
+    /// Puts back the preview and the focus the user actually had, when that item is still visible.
     mutating func restoreBrowsingChrome(from source: ClipboardBrowserState) {
         guard let preferred = source.selectedID, visibleItems.contains(where: { $0.id == preferred }) else { return }
         selectedID = preferred
         guard source.presentation == .preview else { return }
         presentation = .preview
-        focus = .preview
+        focus = source.focus == .editor ? .list : source.focus
     }
 
     mutating func setFocus(_ focus: Focus) {
@@ -339,10 +339,18 @@ final class BrowserSession {
     var holdSavedItems = false
     var preferredSelection: UUID?
     var editorDraft: EditorDraft?
+    /// Clear Recent undo payload. View state dies when the store rebind recreates the browser.
+    var clearedHistory: ClearedClipboardHistory?
+    var historyNotice: String?
 
     func noteRebind() {
         restoreOnNextAppear = true
         holdSavedItems = true
+    }
+
+    /// The replacement store has no rows. The next adopt may show the empty history.
+    func releaseHold() {
+        holdSavedItems = false
     }
 
     /// The recreated view has applied this session. The next real open summons instead of restoring.
@@ -359,8 +367,11 @@ final class BrowserSession {
 
     func adopt(_ snapshots: [ClipboardBrowserState.Item], into browser: inout ClipboardBrowserState) {
         if snapshots.isEmpty, holdSavedItems, state.hasItems { return }
-        let source = holdSavedItems ? state : browser
+        let restoring = holdSavedItems
         browser.replaceItems(snapshots)
-        browser.restoreBrowsingChrome(from: source)
+        if restoring {
+            browser.restoreBrowsingChrome(from: state)
+        }
+        holdSavedItems = false
     }
 }

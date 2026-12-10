@@ -11,9 +11,11 @@ class Tag {
 
     var items: [ClipboardItem] = []
 
-    init(name: String, colorHex: String = "#3a8fd4") {
+    init(id: UUID = UUID(), name: String, colorHex: String = "#3a8fd4", createdAt: Date = Date()) {
+        self.id = id
         self.name = name
         self.colorHex = colorHex
+        self.createdAt = createdAt
     }
 }
 

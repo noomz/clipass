@@ -92,10 +92,8 @@ final class AppServices {
     /// Opens a new connection to the same store. A restart is what recovers a connection that can no longer see its tables.
     func replaceBrokenStore() -> ModelContext? {
         let source = modelContainer.mainContext
-        guard let container = try? Self.openContainer() else { return nil }
-        let context = container.mainContext
-        UnsavedEdits.carry(from: source, to: context)
-        try? context.save()
+        guard let container = try? Self.openContainer(),
+              let context = UnsavedEdits.reopen(source: source, opening: { container.mainContext }) else { return nil }
         if popupSession.isVisible { popupSession.noteRebind() }
         if OverlayWindowController.shared.isPanelVisible { overlaySession.noteRebind() }
         modelContainer = container
