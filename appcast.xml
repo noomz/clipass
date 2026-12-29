@@ -6,14 +6,6 @@
         <description>clipass update feed</description>
         <language>en</language>
         <item>
-            <title>Version 1.8.2</title>
-            <pubDate>Thu, 10 Dec 2026 17:33:25 GMT</pubDate>
-            <sparkle:version>22</sparkle:version>
-            <sparkle:shortVersionString>1.8.2</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/noomz/clipass/releases/download/v1.8.2/clipass-v1.8.2-macos-arm64.dmg" sparkle:edSignature="nz4r6bl/unC9k4E2ZvoQS79YWqUSZHL1E8Hui6k9HqBkvRouvX9tl1XFE1Z40nPfff2+Mzxhr/NyCtVOc6BVAg==" length="3600068" type="application/octet-stream" />
-        </item>
-        <item>
             <title>Version 1.8.1</title>
             <pubDate>Wed, 02 Dec 2026 12:10:21 GMT</pubDate>
             <sparkle:version>21</sparkle:version>
@@ -28,46 +20,6 @@
             <sparkle:shortVersionString>1.8.0</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <enclosure url="https://github.com/noomz/clipass/releases/download/v1.8.0/clipass-v1.8.0-macos-arm64.dmg" sparkle:edSignature="l4iTFFkU0lD+83dUw26+C1kEt6fL89cje0nYceh0XGpDxMadRTwspIjpyRX/nmkSYIJotmMrKoNhns8JC7aMAg==" length="2764539" type="application/octet-stream" />
-        </item>
-        <item>
-            <title>Version 1.7.0</title>
-            <pubDate>Fri, 20 Nov 2026 02:44:40 GMT</pubDate>
-            <sparkle:version>19</sparkle:version>
-            <sparkle:shortVersionString>1.7.0</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/noomz/clipass/releases/download/v1.7.0/clipass-v1.7.0-macos-arm64.dmg" sparkle:edSignature="PS4p8VH/CZ7G16kFX1mgol2t2mayryJYqpknP2MzhTTgfx39gYPXHp6S7HicAgpBcwvkp9iZ3f4cPK1zp2F5CQ==" length="2732989" type="application/octet-stream" />
-        </item>
-        <item>
-            <title>Version 1.6.0</title>
-            <pubDate>Thu, 19 Nov 2026 12:56:58 GMT</pubDate>
-            <sparkle:version>18</sparkle:version>
-            <sparkle:shortVersionString>1.6.0</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/noomz/clipass/releases/download/v1.6.0/clipass-v1.6.0-macos-arm64.dmg" sparkle:edSignature="o06SBjKKbYXtxSWLtnvRR27uPdMB+SnD2TrXU2eUYZsEARYoGokiSJRPr8iHzjfP1ZcDkx3kvFnPy2eyoccPCA==" length="2687194" type="application/octet-stream" />
-        </item>
-        <item>
-            <title>Version 1.5.2</title>
-            <pubDate>Fri, 13 Nov 2026 05:10:05 GMT</pubDate>
-            <sparkle:version>17</sparkle:version>
-            <sparkle:shortVersionString>1.5.2</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/noomz/clipass/releases/download/v1.5.2/clipass-v1.5.2-macos-arm64.dmg" sparkle:edSignature="jR1vCoIgmD262ED14RNyka+abABF8QfF6cOd/jO0oGb7KYLkFbb3wDq+GrFny8YPLdMTCLEhrxg7N2FfO7fZDg==" length="2440886" type="application/octet-stream" />
-        </item>
-        <item>
-            <title>Version 1.5.1</title>
-            <pubDate>Fri, 13 Nov 2026 05:02:45 GMT</pubDate>
-            <sparkle:version>16</sparkle:version>
-            <sparkle:shortVersionString>1.5.1</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/noomz/clipass/releases/download/v1.5.1/clipass-v1.5.1-macos-arm64.dmg" sparkle:edSignature="MdxduPdYU8AI5peBkIfCtHjB6MTnwTfYDWJI2gMx6jNxMy8sj0h5MOD3MKYjwrIvLBCJIk1Tove/0H5zCvTyCQ==" length="2461194" type="application/octet-stream" />
-        </item>
-        <item>
-            <title>Version 1.5.0</title>
-            <pubDate>Fri, 13 Nov 2026 04:43:26 GMT</pubDate>
-            <sparkle:version>15</sparkle:version>
-            <sparkle:shortVersionString>1.5.0</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/noomz/clipass/releases/download/v1.5.0/clipass-v1.5.0-macos-arm64.dmg" sparkle:edSignature="6jE5f3PieSsFAw9Qiekz1v+vTFqAgd5kh82g1hkeeraD49IPYcfCZ3/NgR0p+zknccOEUwSk0gZgBr428JmBBQ==" length="2435520" type="application/octet-stream" />
         </item>
     </channel>
 </rss>
